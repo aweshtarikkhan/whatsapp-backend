@@ -57,6 +57,8 @@ export async function connectToWhatsApp() {
             
             const jid = msg.key.remoteJid;
             if (!jid || isJidGroup(jid) || isJidStatusBroadcast(jid) || isJidNewsletter(jid)) continue;
+            // Skip LID (Linked Identity) JIDs - these are internal WhatsApp IDs, not real phone numbers
+            if (jid.endsWith('@lid')) continue;
 
             const fromMe = msg.key.fromMe;
             const phone = jid.split('@')[0];
