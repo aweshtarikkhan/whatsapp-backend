@@ -57,11 +57,26 @@ export async function connectToWhatsApp() {
             
             const jid = msg.key.remoteJid;
             if (!jid || isJidGroup(jid) || isJidStatusBroadcast(jid) || isJidNewsletter(jid)) continue;
-            // Skip LID (Linked Identity) JIDs - these are internal WhatsApp IDs, not real phone numbers
-            if (jid.endsWith('@lid')) continue;
 
             const fromMe = msg.key.fromMe;
-            const phone = jid.split('@')[0];
+            let phone: string;
+
+            if (jid.endsWith('@lid')) {
+                // LID = Linked Identity. Skip outgoing LID messages (duplicates of @s.whatsapp.net)
+                if (fromMe) continue;
+                // For incoming LID messages, try to get real phone from verifiedBizName or participant
+                const participant = msg.key.participant;
+                if (participant && participant.includes('@s.whatsapp.net')) {
+                    phone = participant.split('@')[0];
+                } else {
+                    // Log and skip if we can't resolve
+                    console.log(`[LID-SKIP] Cannot resolve LID: ${jid}`);
+                    continue;
+                }
+            } else {
+                phone = jid.split('@')[0];
+            }
+
             const text = msg.message?.conversation || msg.message?.extendedTextMessage?.text || '';
             const msgId = msg.key.id || '';
 
