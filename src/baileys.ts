@@ -8,6 +8,9 @@ let sock: ReturnType<typeof makeWASocket> | null = null;
 let currentQR: string | null = null;
 let connectionStatus: 'connecting' | 'open' | 'close' = 'close';
 
+// Map LID -> real phone number
+const lidToPhone: Map<string, string> = new Map();
+
 export async function connectToWhatsApp() {
     const { state, saveCreds } = await useMultiFileAuthState('auth_info_baileys');
     const { version } = await fetchLatestBaileysVersion();
@@ -49,6 +52,28 @@ export async function connectToWhatsApp() {
         }
     });
 
+    // Build LID -> phone mapping from contacts
+    sock.ev.on('contacts.upsert', (contacts) => {
+        for (const contact of contacts) {
+            if (contact.id && contact.lid) {
+                const phone = contact.id.split('@')[0];
+                const lid = contact.lid.split('@')[0];
+                lidToPhone.set(lid, phone);
+                console.log(`[LID-MAP] ${lid} -> ${phone}`);
+            }
+        }
+    });
+
+    sock.ev.on('contacts.update', (contacts) => {
+        for (const contact of contacts) {
+            if (contact.id && (contact as any).lid) {
+                const phone = contact.id.split('@')[0];
+                const lid = (contact as any).lid.split('@')[0];
+                lidToPhone.set(lid, phone);
+            }
+        }
+    });
+
     sock.ev.on('messages.upsert', async (m) => {
         if (m.type !== 'notify') return;
 
@@ -62,16 +87,17 @@ export async function connectToWhatsApp() {
             let phone: string;
 
             if (jid.endsWith('@lid')) {
-                // LID = Linked Identity. Skip outgoing LID messages (duplicates of @s.whatsapp.net)
+                // Skip outgoing LID messages (duplicates)
                 if (fromMe) continue;
-                // For incoming LID messages, try to get real phone from verifiedBizName or participant
-                const participant = msg.key.participant;
-                if (participant && participant.includes('@s.whatsapp.net')) {
-                    phone = participant.split('@')[0];
+                
+                const lidNumber = jid.split('@')[0];
+                const resolved = lidToPhone.get(lidNumber);
+                if (resolved) {
+                    phone = resolved;
                 } else {
-                    // Log and skip if we can't resolve
-                    console.log(`[LID-SKIP] Cannot resolve LID: ${jid}`);
-                    continue;
+                    // Use LID number as fallback so messages are not lost
+                    phone = lidNumber;
+                    console.log(`[LID-UNRESOLVED] Using LID as phone: ${lidNumber}`);
                 }
             } else {
                 phone = jid.split('@')[0];
