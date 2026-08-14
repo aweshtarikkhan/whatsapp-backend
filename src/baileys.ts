@@ -129,3 +129,8 @@ export function getStatus() {
         qr: currentQR
     };
 }
+
+export function registerLidMapping(lid: string, phone: string) {
+    lidToPhone.set(lid, phone);
+    console.log(`[LID-MANUAL-MAP] ${lid} -> ${phone}`);
+}

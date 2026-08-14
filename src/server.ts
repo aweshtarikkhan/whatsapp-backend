@@ -59,6 +59,13 @@ app.post('/api/message/send', async (req, res) => {
 
         const sentMsg = await sock.sendMessage(jid, { text });
         
+        // Register LID mapping if available
+        const { registerLidMapping } = await import('./baileys');
+        if (sentMsg?.key?.remoteJid && sentMsg.key.remoteJid.endsWith('@lid')) {
+            const lid = sentMsg.key.remoteJid.split('@')[0];
+            registerLidMapping(lid, cleanPhone);
+        }
+
         // Save to DB
         const msgId = sentMsg?.key.id || '';
         const chatId = await upsertChat(cleanPhone, text, org_id);
