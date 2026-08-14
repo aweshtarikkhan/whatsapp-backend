@@ -92,8 +92,14 @@ export async function connectToWhatsApp() {
                 
                 const lidNumber = jid.split('@')[0];
                 const resolved = lidToPhone.get(lidNumber);
+                const altJid = (msg.key as any).remoteJidAlt;
+                
                 if (resolved) {
                     phone = resolved;
+                } else if (altJid && altJid.includes('@s.whatsapp.net')) {
+                    // Use the alternative JID which has the real phone number
+                    phone = altJid.split('@')[0];
+                    lidToPhone.set(lidNumber, phone);
                 } else {
                     // Try participant field
                     const participant = msg.key.participant;
@@ -104,7 +110,6 @@ export async function connectToWhatsApp() {
                         // Use LID number as fallback so messages are not lost
                         phone = lidNumber;
                         console.log(`[LID-UNRESOLVED] Using LID as phone: ${lidNumber}`);
-                        console.log(JSON.stringify(msg, null, 2));
                     }
                 }
             } else {
