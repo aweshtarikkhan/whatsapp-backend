@@ -18,6 +18,25 @@ export async function getDefaultOrgId(): Promise<string | null> {
 }
 
 export async function upsertChat(phone: string, text: string, orgId?: string | null): Promise<string | null> {
+  if (!orgId) {
+    // For incoming messages, try to inherit the org_id from an existing chat for this phone number
+    try {
+      const { data: existingChat } = await supabase
+        .from('whatsapp_chats')
+        .select('org_id')
+        .eq('phone_number', phone)
+        .order('created_at', { ascending: false })
+        .limit(1)
+        .maybeSingle();
+        
+      if (existingChat?.org_id) {
+        orgId = existingChat.org_id;
+      }
+    } catch (e) {
+      console.error("Error finding existing chat org_id:", e);
+    }
+  }
+
   if (!orgId) orgId = await getDefaultOrgId();
   if (!orgId) return null;
 
@@ -71,6 +90,19 @@ export async function insertMessage(
   messageId: string, 
   orgId?: string | null
 ) {
+  if (!orgId) {
+    try {
+      const { data: chat } = await supabase
+        .from('whatsapp_chats')
+        .select('org_id')
+        .eq('id', chatId)
+        .single();
+      if (chat?.org_id) {
+        orgId = chat.org_id;
+      }
+    } catch (e) {}
+  }
+  
   if (!orgId) orgId = await getDefaultOrgId();
   if (!orgId) return;
 
