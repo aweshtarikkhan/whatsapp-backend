@@ -52,8 +52,8 @@ app.post('/api/message/send', async (req, res) => {
     const jid = `${cleanPhone}@s.whatsapp.net`;
 
     try {
-        const [result] = await sock.onWhatsApp(jid);
-        if (!result?.exists) {
+        const result = await sock.onWhatsApp(jid);
+        if (!result || !result[0]?.exists) {
             return res.status(400).json({ error: 'Phone number not registered on WhatsApp' });
         }
 
