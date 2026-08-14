@@ -1,19 +1,18 @@
-import { Client } from 'pg';
+import { createClient } from '@supabase/supabase-js';
 import dotenv from 'dotenv';
 dotenv.config();
 
-const db = new Client({
-  connectionString: process.env.DATABASE_URL
-});
+const supabaseUrl = process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '';
+const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.VITE_SUPABASE_PUBLISHABLE_KEY || '';
 
-db.connect().catch(e => console.error("DB connection error:", e));
+export const supabase = createClient(supabaseUrl, supabaseKey);
 
 export async function getDefaultOrgId(): Promise<string | null> {
   try {
-    const res = await db.query('SELECT id FROM public.organizations LIMIT 1');
-    return res.rows[0]?.id || null;
+    const { data } = await supabase.from('organizations').select('id').limit(1).single();
+    return data?.id || null;
   } catch (e) {
-    console.error(e);
+    console.error("Error fetching default org ID:", e);
     return null;
   }
 }
@@ -23,20 +22,40 @@ export async function upsertChat(phone: string, text: string, orgId?: string | n
   if (!orgId) return null;
 
   try {
-    const check = await db.query('SELECT id FROM public.whatsapp_chats WHERE phone_number = $1 AND org_id = $2', [phone, orgId]);
-    if (check.rows.length > 0) {
-      const chatId = check.rows[0].id;
-      await db.query(
-        'UPDATE public.whatsapp_chats SET last_message_text = $1, last_message_at = NOW(), updated_at = NOW() WHERE id = $2',
-        [text, chatId]
-      );
-      return chatId;
+    const { data: check } = await supabase
+      .from('whatsapp_chats')
+      .select('id')
+      .eq('phone_number', phone)
+      .eq('org_id', orgId)
+      .maybeSingle();
+
+    if (check?.id) {
+      await supabase
+        .from('whatsapp_chats')
+        .update({
+          last_message_text: text,
+          last_message_at: new Date().toISOString(),
+          updated_at: new Date().toISOString()
+        })
+        .eq('id', check.id);
+      return check.id;
     } else {
-      const res = await db.query(
-        'INSERT INTO public.whatsapp_chats (org_id, phone_number, last_message_text, last_message_at) VALUES ($1, $2, $3, NOW()) RETURNING id',
-        [orgId, phone, text]
-      );
-      return res.rows[0].id;
+      const { data: res, error } = await supabase
+        .from('whatsapp_chats')
+        .insert({
+          org_id: orgId,
+          phone_number: phone,
+          last_message_text: text,
+          last_message_at: new Date().toISOString()
+        })
+        .select('id')
+        .single();
+      
+      if (error) {
+        console.error("Error inserting chat:", error);
+        return null;
+      }
+      return res?.id || null;
     }
   } catch (e) {
     console.error("Error upserting chat:", e);
@@ -44,15 +63,31 @@ export async function upsertChat(phone: string, text: string, orgId?: string | n
   }
 }
 
-export async function insertMessage(chatId: string, phone: string, direction: 'incoming'|'outgoing', text: string, messageId: string, orgId?: string | null) {
+export async function insertMessage(
+  chatId: string, 
+  phone: string, 
+  direction: 'incoming' | 'outgoing', 
+  text: string, 
+  messageId: string, 
+  orgId?: string | null
+) {
   if (!orgId) orgId = await getDefaultOrgId();
   if (!orgId) return;
 
   try {
-    await db.query(
-      'INSERT INTO public.whatsapp_messages (org_id, chat_id, phone_number, direction, message_text, message_id) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING',
-      [orgId, chatId, phone, direction, text, messageId]
-    );
+    const { error } = await supabase
+      .from('whatsapp_messages')
+      .insert({
+        org_id: orgId,
+        chat_id: chatId,
+        phone_number: phone,
+        direction,
+        message_text: text,
+        message_id: messageId
+      });
+    if (error) {
+      console.error("Error inserting message into Supabase:", error);
+    }
   } catch (e) {
     console.error("Error inserting message:", e);
   }
@@ -62,11 +97,22 @@ export async function saveSessionData(sessionId: string, data: any, orgId?: stri
   if (!orgId) orgId = await getDefaultOrgId();
   if (!orgId) return;
   try {
-    const check = await db.query('SELECT id FROM public.whatsapp_sessions WHERE session_id = $1 AND org_id = $2', [sessionId, orgId]);
-    if (check.rows.length > 0) {
-      await db.query('UPDATE public.whatsapp_sessions SET session_data = $1, updated_at = NOW() WHERE session_id = $2 AND org_id = $3', [data, sessionId, orgId]);
+    const { data: check } = await supabase
+      .from('whatsapp_sessions')
+      .select('id')
+      .eq('session_id', sessionId)
+      .eq('org_id', orgId)
+      .maybeSingle();
+
+    if (check?.id) {
+      await supabase
+        .from('whatsapp_sessions')
+        .update({ session_data: data, updated_at: new Date().toISOString() })
+        .eq('id', check.id);
     } else {
-      await db.query('INSERT INTO public.whatsapp_sessions (org_id, session_id, session_data) VALUES ($1, $2, $3)', [orgId, sessionId, data]);
+      await supabase
+        .from('whatsapp_sessions')
+        .insert({ org_id: orgId, session_id: sessionId, session_data: data });
     }
   } catch (e) {
     console.error("Error saving session:", e);
@@ -77,8 +123,14 @@ export async function getSessionData(sessionId: string, orgId?: string | null): 
   if (!orgId) orgId = await getDefaultOrgId();
   if (!orgId) return null;
   try {
-    const res = await db.query('SELECT session_data FROM public.whatsapp_sessions WHERE session_id = $1 AND org_id = $2', [sessionId, orgId]);
-    return res.rows[0]?.session_data || null;
+    const { data } = await supabase
+      .from('whatsapp_sessions')
+      .select('session_data')
+      .eq('session_id', sessionId)
+      .eq('org_id', orgId)
+      .maybeSingle();
+
+    return data?.session_data || null;
   } catch (e) {
     console.error("Error getting session:", e);
     return null;
@@ -89,7 +141,11 @@ export async function removeSessionData(sessionId: string, orgId?: string | null
   if (!orgId) orgId = await getDefaultOrgId();
   if (!orgId) return;
   try {
-    await db.query('DELETE FROM public.whatsapp_sessions WHERE session_id = $1 AND org_id = $2', [sessionId, orgId]);
+    await supabase
+      .from('whatsapp_sessions')
+      .delete()
+      .eq('session_id', sessionId)
+      .eq('org_id', orgId);
   } catch (e) {
     console.error("Error removing session:", e);
   }
