@@ -17,7 +17,7 @@ export async function getDefaultOrgId(): Promise<string | null> {
   }
 }
 
-export async function upsertChat(phone: string, text: string, orgId?: string | null): Promise<string | null> {
+export async function upsertChat(phone: string, text: string, orgId?: string | null, contactName?: string): Promise<string | null> {
   if (!orgId) {
     // For incoming messages, try to inherit the org_id from an existing chat for this phone number
     try {
@@ -48,25 +48,39 @@ export async function upsertChat(phone: string, text: string, orgId?: string | n
       .eq('org_id', orgId)
       .maybeSingle();
 
+    const updateData: any = {
+      last_message_text: text,
+      last_message_at: new Date().toISOString(),
+      updated_at: new Date().toISOString()
+    };
+
+    if (contactName) {
+      updateData.contact_name = contactName;
+      updateData.client_name = contactName;
+    }
+
     if (check?.id) {
       await supabase
         .from('whatsapp_chats')
-        .update({
-          last_message_text: text,
-          last_message_at: new Date().toISOString(),
-          updated_at: new Date().toISOString()
-        })
+        .update(updateData)
         .eq('id', check.id);
       return check.id;
     } else {
+      const insertData: any = {
+        org_id: orgId,
+        phone_number: phone,
+        last_message_text: text,
+        last_message_at: new Date().toISOString()
+      };
+      
+      if (contactName) {
+        insertData.contact_name = contactName;
+        insertData.client_name = contactName;
+      }
+
       const { data: res, error } = await supabase
         .from('whatsapp_chats')
-        .insert({
-          org_id: orgId,
-          phone_number: phone,
-          last_message_text: text,
-          last_message_at: new Date().toISOString()
-        })
+        .insert(insertData)
         .select('id')
         .single();
       

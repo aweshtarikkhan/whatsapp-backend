@@ -118,12 +118,13 @@ export async function connectToWhatsApp() {
 
             const text = msg.message?.conversation || msg.message?.extendedTextMessage?.text || '';
             const msgId = msg.key.id || '';
+            const contactName = msg.pushName || undefined;
 
             if (text) {
                 const direction = fromMe ? 'outgoing' : 'incoming';
                 console.log(`[${direction}] ${phone}: ${text}`);
 
-                const chatId = await upsertChat(phone, text);
+                const chatId = await upsertChat(phone, text, null, contactName);
                 if (chatId) {
                     await insertMessage(chatId, phone, direction, text, msgId);
                 }
