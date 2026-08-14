@@ -95,9 +95,17 @@ export async function connectToWhatsApp() {
                 if (resolved) {
                     phone = resolved;
                 } else {
-                    // Use LID number as fallback so messages are not lost
-                    phone = lidNumber;
-                    console.log(`[LID-UNRESOLVED] Using LID as phone: ${lidNumber}`);
+                    // Try participant field
+                    const participant = msg.key.participant;
+                    if (participant && participant.includes('@s.whatsapp.net')) {
+                        phone = participant.split('@')[0];
+                        lidToPhone.set(lidNumber, phone);
+                    } else {
+                        // Use LID number as fallback so messages are not lost
+                        phone = lidNumber;
+                        console.log(`[LID-UNRESOLVED] Using LID as phone: ${lidNumber}`);
+                        console.log(JSON.stringify(msg, null, 2));
+                    }
                 }
             } else {
                 phone = jid.split('@')[0];
