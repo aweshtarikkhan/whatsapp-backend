@@ -2,20 +2,63 @@ import makeWASocket, { useMultiFileAuthState, DisconnectReason, fetchLatestBaile
 import { Boom } from '@hapi/boom';
 import pino from 'pino';
 import { upsertChat, insertMessage } from './db';
+import fs from 'fs';
+import path from 'path';
 
 const logger = pino({ level: 'silent' });
-let sock: ReturnType<typeof makeWASocket> | null = null;
-let currentQR: string | null = null;
-let connectionStatus: 'connecting' | 'open' | 'close' = 'close';
 
-// Map LID -> real phone number
-const lidToPhone: Map<string, string> = new Map();
+export interface Session {
+    sock: ReturnType<typeof makeWASocket> | null;
+    currentQR: string | null;
+    connectionStatus: 'connecting' | 'open' | 'close';
+    lidToPhone: Map<string, string>;
+}
 
-export async function connectToWhatsApp() {
-    const { state, saveCreds } = await useMultiFileAuthState('auth_info_baileys');
+const sessions = new Map<string, Session>();
+
+export function getSession(orgId: string): Session | undefined {
+    return sessions.get(orgId);
+}
+
+export async function disconnectWhatsApp(orgId: string) {
+    const session = sessions.get(orgId);
+    if (session?.sock) {
+        session.sock.logout();
+        session.sock.end(undefined);
+    }
+    sessions.delete(orgId);
+    
+    // Clean up folder
+    const folder = `auth_info_baileys_${orgId}`;
+    try {
+        if (fs.existsSync(folder)) {
+            fs.rmSync(folder, { recursive: true, force: true });
+        }
+    } catch (e) {
+        console.error(`Failed to delete auth folder for ${orgId}:`, e);
+    }
+}
+
+export async function connectToWhatsApp(orgId: string) {
+    if (sessions.has(orgId)) {
+        const existing = sessions.get(orgId)!;
+        if (existing.connectionStatus === 'open' || existing.connectionStatus === 'connecting') {
+            return existing;
+        }
+    }
+
+    const session: Session = {
+        sock: null,
+        currentQR: null,
+        connectionStatus: 'connecting',
+        lidToPhone: new Map()
+    };
+    sessions.set(orgId, session);
+
+    const { state, saveCreds } = await useMultiFileAuthState(`auth_info_baileys_${orgId}`);
     const { version } = await fetchLatestBaileysVersion();
 
-    sock = makeWASocket({
+    const sock = makeWASocket({
         version,
         logger,
         printQRInTerminal: true,
@@ -23,6 +66,7 @@ export async function connectToWhatsApp() {
         browser: Browsers.macOS('Desktop'),
         syncFullHistory: false,
     });
+    session.sock = sock;
 
     sock.ev.on('creds.update', saveCreds);
 
@@ -30,36 +74,34 @@ export async function connectToWhatsApp() {
         const { connection, lastDisconnect, qr } = update;
 
         if (qr) {
-            currentQR = qr;
+            session.currentQR = qr;
         }
 
         if (connection === 'close') {
-            connectionStatus = 'close';
+            session.connectionStatus = 'close';
             const shouldReconnect = (lastDisconnect?.error as Boom)?.output?.statusCode !== DisconnectReason.loggedOut;
-            console.log('connection closed due to ', lastDisconnect?.error, ', reconnecting ', shouldReconnect);
+            console.log(`[${orgId}] connection closed due to `, lastDisconnect?.error, ', reconnecting ', shouldReconnect);
             if (shouldReconnect) {
-                connectToWhatsApp();
+                connectToWhatsApp(orgId);
             } else {
-                console.log('Logged out. Please delete auth_info_baileys folder and restart.');
-                currentQR = null;
+                console.log(`[${orgId}] Logged out. Automatically cleaning up.`);
+                disconnectWhatsApp(orgId);
             }
         } else if (connection === 'open') {
-            console.log('opened connection');
-            connectionStatus = 'open';
-            currentQR = null;
+            console.log(`[${orgId}] opened connection`);
+            session.connectionStatus = 'open';
+            session.currentQR = null;
         } else if (connection === 'connecting') {
-            connectionStatus = 'connecting';
+            session.connectionStatus = 'connecting';
         }
     });
 
-    // Build LID -> phone mapping from contacts
     sock.ev.on('contacts.upsert', (contacts) => {
         for (const contact of contacts) {
             if (contact.id && contact.lid) {
                 const phone = contact.id.split('@')[0];
                 const lid = contact.lid.split('@')[0];
-                lidToPhone.set(lid, phone);
-                console.log(`[LID-MAP] ${lid} -> ${phone}`);
+                session.lidToPhone.set(lid, phone);
             }
         }
     });
@@ -69,7 +111,7 @@ export async function connectToWhatsApp() {
             if (contact.id && (contact as any).lid) {
                 const phone = contact.id.split('@')[0];
                 const lid = (contact as any).lid.split('@')[0];
-                lidToPhone.set(lid, phone);
+                session.lidToPhone.set(lid, phone);
             }
         }
     });
@@ -87,29 +129,24 @@ export async function connectToWhatsApp() {
             let phone: string;
 
             if (jid.endsWith('@lid')) {
-                // Skip outgoing LID messages (duplicates)
                 if (fromMe) continue;
                 
                 const lidNumber = jid.split('@')[0];
-                const resolved = lidToPhone.get(lidNumber);
+                const resolved = session.lidToPhone.get(lidNumber);
                 const altJid = (msg.key as any).remoteJidAlt;
                 
                 if (resolved) {
                     phone = resolved;
                 } else if (altJid && altJid.includes('@s.whatsapp.net')) {
-                    // Use the alternative JID which has the real phone number
                     phone = altJid.split('@')[0];
-                    lidToPhone.set(lidNumber, phone);
+                    session.lidToPhone.set(lidNumber, phone);
                 } else {
-                    // Try participant field
                     const participant = msg.key.participant;
                     if (participant && participant.includes('@s.whatsapp.net')) {
                         phone = participant.split('@')[0];
-                        lidToPhone.set(lidNumber, phone);
+                        session.lidToPhone.set(lidNumber, phone);
                     } else {
-                        // Use LID number as fallback so messages are not lost
                         phone = lidNumber;
-                        console.log(`[LID-UNRESOLVED] Using LID as phone: ${lidNumber}`);
                     }
                 }
             } else {
@@ -122,29 +159,22 @@ export async function connectToWhatsApp() {
 
             if (text) {
                 const direction = fromMe ? 'outgoing' : 'incoming';
-                console.log(`[${direction}] ${phone}: ${text}`);
+                console.log(`[${orgId}] [${direction}] ${phone}: ${text}`);
 
-                const chatId = await upsertChat(phone, text, null, contactName);
+                const chatId = await upsertChat(phone, text, orgId, contactName);
                 if (chatId) {
-                    await insertMessage(chatId, phone, direction, text, msgId);
+                    await insertMessage(chatId, phone, direction, text, msgId, orgId);
                 }
             }
         }
     });
+    
+    return session;
 }
 
-export function getSocket() {
-    return sock;
-}
-
-export function getStatus() {
-    return {
-        status: connectionStatus,
-        qr: currentQR
-    };
-}
-
-export function registerLidMapping(lid: string, phone: string) {
-    lidToPhone.set(lid, phone);
-    console.log(`[LID-MANUAL-MAP] ${lid} -> ${phone}`);
+export function registerLidMapping(orgId: string, lid: string, phone: string) {
+    const session = sessions.get(orgId);
+    if (session) {
+        session.lidToPhone.set(lid, phone);
+    }
 }
