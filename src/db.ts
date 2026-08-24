@@ -68,7 +68,7 @@ export async function upsertChat(phone: string, text: string, orgId?: string | n
     } else {
       const insertData: any = {
         org_id: orgId,
-        phone_number: phone,
+        phone_number: phone, client_phone: phone,
         last_message_text: text,
         last_message_at: new Date().toISOString()
       };
@@ -126,7 +126,7 @@ export async function insertMessage(
       .insert({
         org_id: orgId,
         chat_id: chatId,
-        phone_number: phone,
+        phone_number: phone, client_phone: phone,
         direction,
         message_text: text,
         message_id: messageId
