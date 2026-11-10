@@ -9,6 +9,7 @@ import path from 'path';
 import { Pool } from 'pg';
 import { S3Client, PutObjectCommand } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
+import { registerMetaRoutes } from './meta';
 
 dotenv.config();
 
@@ -17,7 +18,7 @@ const dbUrl = rawDbUrl.replace(/\?sslmode=[^&]+/, '').replace(/&sslmode=[^&]+/, 
 
 const pgPool = new Pool({
   connectionString: dbUrl,
-  ssl: false
+  ssl: { rejectUnauthorized: false }
 });
 
 async function getOrgEmailSettings(orgId?: string | null) {
@@ -164,26 +165,6 @@ app.post('/api/email/send', async (req, res) => {
         let smtpPass = process.env.SES_SMTP_PASS || '';
         let smtpSecure = false;
 
-        if (settings?.provider_type === 'smtp' || settings?.provider_type === 'gmail') {
-            if (settings.smtp_host && settings.smtp_user && settings.smtp_pass) {
-                smtpHost = settings.smtp_host;
-                smtpPort = settings.smtp_port || 587;
-                smtpUser = settings.smtp_user;
-                smtpPass = settings.smtp_pass;
-                smtpSecure = settings.smtp_secure || false;
-            }
-        }
-
-        const transporter = nodemailer.createTransport({
-            host: smtpHost,
-            port: smtpPort,
-            secure: smtpSecure,
-            auth: {
-                user: smtpUser,
-                pass: smtpPass,
-            },
-        });
-
         const toArray = Array.isArray(to) ? to : [to];
         const mailOptions: any = {
             from: `"${fromName}" <${fromEmail}>`,
@@ -212,9 +193,68 @@ app.post('/api/email/send', async (req, res) => {
             });
         }
 
-        const info = await transporter.sendMail(mailOptions);
-        console.log(`Email sent successfully from <${fromEmail}>:`, info.messageId);
-        return res.json({ success: true, messageId: info.messageId, fromEmail, fromName });
+        // 1. Custom SMTP or Gmail
+        if (settings?.provider_type === 'smtp' || settings?.provider_type === 'gmail') {
+            if (settings.smtp_host && settings.smtp_user && settings.smtp_pass) {
+                const transporter = nodemailer.createTransport({
+                    host: settings.smtp_host,
+                    port: settings.smtp_port || 587,
+                    secure: settings.smtp_secure || false,
+                    auth: {
+                        user: settings.smtp_user,
+                        pass: settings.smtp_pass,
+                    },
+                });
+
+                const info = await transporter.sendMail(mailOptions);
+                console.log(`Email sent via custom SMTP from <${fromEmail}>:`, info.messageId);
+                return res.json({ success: true, messageId: info.messageId, fromEmail, fromName });
+            }
+        }
+
+        // 2. AWS SES Native SDK Dispatch (handles verified custom domain & platform default)
+        try {
+            const { SESClient, SendRawEmailCommand } = await import('@aws-sdk/client-ses');
+            const ses = new SESClient({
+                region: AWS_SES_REGION,
+                credentials: {
+                    accessKeyId: AWS_ACCESS_KEY_ID,
+                    secretAccessKey: AWS_SECRET_ACCESS_KEY,
+                }
+            });
+
+            const mailComposer = nodemailer.createTransport({
+                streamTransport: true,
+                buffer: true,
+            });
+
+            const compiled = await mailComposer.sendMail(mailOptions);
+            const rawBytes = compiled.message;
+
+            const sendRes = await ses.send(new SendRawEmailCommand({
+                RawMessage: { Data: rawBytes }
+            }));
+
+            console.log(`Email sent via AWS SES SDK from <${fromEmail}>:`, sendRes.MessageId);
+            return res.json({ success: true, messageId: sendRes.MessageId, fromEmail, fromName });
+        } catch (sesErr: any) {
+            console.error('AWS SES SDK error, attempting fallback SMTP:', sesErr);
+            // Fallback to SES SMTP transporter if available
+            if (smtpUser && smtpPass) {
+                const transporter = nodemailer.createTransport({
+                    host: smtpHost,
+                    port: smtpPort,
+                    secure: smtpSecure,
+                    auth: {
+                        user: smtpUser,
+                        pass: smtpPass,
+                    },
+                });
+                const info = await transporter.sendMail(mailOptions);
+                return res.json({ success: true, messageId: info.messageId, fromEmail, fromName });
+            }
+            throw sesErr;
+        }
     } catch (e: any) {
         console.error('Error dispatching email:', e);
         return res.status(500).json({ error: e.message || 'Failed to dispatch email' });
@@ -257,6 +297,7 @@ app.post('/api/domain/register', async (req, res) => {
             {
                 type: "TXT",
                 record: "Verification Token",
+                hostPrefix: "_amazonses",
                 name: `_amazonses.${cleanDomain}`,
                 value: verificationToken,
                 ttl: "Auto",
@@ -265,11 +306,30 @@ app.post('/api/domain/register', async (req, res) => {
             ...dkimTokens.map((token, i) => ({
                 type: "CNAME",
                 record: `DKIM ${i + 1}`,
+                hostPrefix: `${token}._domainkey`,
                 name: `${token}._domainkey.${cleanDomain}`,
                 value: `${token}.dkim.amazonses.com`,
                 ttl: "Auto",
                 status: "pending"
-            }))
+            })),
+            {
+                type: "TXT",
+                record: "SPF (Deliverability)",
+                hostPrefix: "@",
+                name: cleanDomain,
+                value: "v=spf1 include:amazonses.com ~all",
+                ttl: "Auto",
+                status: "pending"
+            },
+            {
+                type: "TXT",
+                record: "DMARC (Anti-Spoofing)",
+                hostPrefix: "_dmarc",
+                name: `_dmarc.${cleanDomain}`,
+                value: "v=DMARC1; p=none;",
+                ttl: "Auto",
+                status: "pending"
+            }
         ];
 
         // Save into DB for this organization directly using pgPool
@@ -334,15 +394,64 @@ app.post('/api/domain/verify', async (req, res) => {
         const idStatus = verAttrs.VerificationAttributes?.[cleanDomain]?.VerificationStatus || 'Pending';
         const dkimStatus = dkimAttrs.DkimAttributes?.[cleanDomain]?.DkimVerificationStatus || 'Pending';
 
-        const isVerified = (idStatus === 'Success' && dkimStatus === 'Success');
-        const status = isVerified ? 'verified' : (idStatus === 'Failed' || dkimStatus === 'Failed' ? 'failed' : 'pending');
+        const isVerified = (idStatus === 'Success' || dkimStatus === 'Success');
+        const status = isVerified ? 'verified' : (idStatus === 'Failed' && dkimStatus === 'Failed' ? 'failed' : 'pending');
 
         // Fetch existing records from PostgreSQL directly
         const currentRes = await pgPool.query('SELECT dns_records FROM organization_email_settings WHERE org_id = $1', [orgId]);
-        const updatedRecords = (currentRes.rows[0]?.dns_records || []).map((r: any) => ({
-            ...r,
-            status: isVerified ? 'verified' : 'pending'
-        }));
+        let existingRecords = currentRes.rows[0]?.dns_records || [];
+
+        // Ensure SPF and DMARC are present even if previous registration didn't have them
+        const hasSpf = existingRecords.some((r: any) => r.record && r.record.includes('SPF'));
+        const hasDmarc = existingRecords.some((r: any) => r.record && r.record.includes('DMARC'));
+
+        if (!hasSpf) {
+            existingRecords.push({
+                type: "TXT",
+                record: "SPF (Deliverability)",
+                hostPrefix: "@",
+                name: cleanDomain,
+                value: "v=spf1 include:amazonses.com ~all",
+                ttl: "Auto",
+                status: isVerified ? 'verified' : 'pending'
+            });
+        }
+        if (!hasDmarc) {
+            existingRecords.push({
+                type: "TXT",
+                record: "DMARC (Anti-Spoofing)",
+                hostPrefix: "_dmarc",
+                name: `_dmarc.${cleanDomain}`,
+                value: "v=DMARC1; p=none;",
+                ttl: "Auto",
+                status: isVerified ? 'verified' : 'pending'
+            });
+        }
+        
+        const updatedRecords = existingRecords.map((r: any) => {
+            let recordStatus = 'pending';
+            let prefix = r.hostPrefix;
+            if (r.record === 'Verification Token') {
+                prefix = prefix || '_amazonses';
+                recordStatus = idStatus === 'Success' ? 'verified' : (idStatus === 'Failed' ? 'failed' : 'pending');
+            } else if (r.record && r.record.startsWith('DKIM')) {
+                prefix = prefix || (r.name ? r.name.replace(`.${cleanDomain}`, '') : '');
+                recordStatus = dkimStatus === 'Success' ? 'verified' : (dkimStatus === 'Failed' ? 'failed' : 'pending');
+            } else if (r.record && r.record.includes('SPF')) {
+                prefix = prefix || '@';
+                recordStatus = isVerified ? 'verified' : 'pending';
+            } else if (r.record && r.record.includes('DMARC')) {
+                prefix = prefix || '_dmarc';
+                recordStatus = isVerified ? 'verified' : 'pending';
+            } else {
+                recordStatus = isVerified ? 'verified' : 'pending';
+            }
+            return {
+                ...r,
+                hostPrefix: prefix,
+                status: recordStatus
+            };
+        });
 
         await pgPool.query(`
             UPDATE organization_email_settings SET
@@ -455,6 +564,9 @@ app.post('/api/storage/presigned-url', async (req, res) => {
         res.status(500).json({ error: error.message });
     }
 });
+
+// Register Meta (Facebook & Instagram) Lead Ads Webhook & Graph API routes
+registerMetaRoutes(app, pgPool);
 
 const PORT = process.env.PORT || 3010;
 app.listen(PORT, () => {
